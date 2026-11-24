@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 """nu-vpn: hands-off GlobalProtect (SAML) sign-in for NetworkManager.
 
-When you click Connect on the VPN in Plasma's network applet, NetworkManager
-asks its secret agents for the VPN cookie. `nu-vpn agent` is registered after
-Plasma's agent, so NetworkManager asks it first. It then:
+When you click Connect on the VPN, NetworkManager asks a secret agent for the
+VPN cookie. Either nu-vpn answers itself (`nu-vpn agent`, registered after
+Plasma's agent so NetworkManager asks it first), or the agent that answers is
+nm-applet, which runs the openconnect plugin's auth dialog, and that dialog is
+`nu-vpn auth-dialog` (see the NixOS config). Either way it:
 
   1. asks the GlobalProtect portal where to sign in (Microsoft Entra SAML),
   2. drives a hidden WebKit view: fills in the username and the password from
@@ -22,6 +24,7 @@ Subcommands:
   login    run the sign-in once and print what happened (for debugging)
   agent    run the NetworkManager secret agent (the systemd user service)
   connect  bring the VPN up through NetworkManager (same as clicking Connect)
+  auth-dialog  NetworkManager's VPN auth-dialog protocol, for nm-applet
   forget   clear the remembered Microsoft/Duo browser session
 """
 
@@ -893,15 +896,18 @@ def do_login(cfg, uuid, interactive=True, timeout=LOGIN_TIMEOUT, probe=False):
     return openconnect_auth(vpn, result)
 
 
+def login_secrets(cfg, uuid, interactive=True, timeout=LOGIN_TIMEOUT, probe=False):
+    if os.environ.get("NU_VPN_FAKE_LOGIN"):          # for testing the wiring only
+        return {"cookie": "fake", "gateway": "https://127.0.0.1:9/", "gwcert": "pin-sha256:fake"}
+    return do_login(cfg, uuid, interactive=interactive, timeout=timeout, probe=probe)
+
+
 def cmd_login(args, cfg):
     uuid = args.uuid or (config_uuids(cfg) or [None])[0]
     if not uuid:
         raise Abort(f"no VPN connection configured; run: {APP} setup")
-    if os.environ.get("NU_VPN_FAKE_LOGIN"):          # for testing the agent wiring only
-        secrets = {"cookie": "fake", "gateway": "https://127.0.0.1:9/", "gwcert": "pin-sha256:fake"}
-    else:
-        secrets = do_login(cfg, uuid, interactive=not args.no_interaction,
-                           timeout=args.timeout, probe=args.probe)
+    secrets = login_secrets(cfg, uuid, interactive=not args.no_interaction,
+                            timeout=args.timeout, probe=args.probe)
     if args.json:
         json.dump(secrets, sys.stdout)
         sys.stdout.write("\n")
@@ -909,6 +915,65 @@ def cmd_login(args, cfg):
         print(json.dumps(secrets["probe"], indent=2))
     else:
         print(f"signed in; gateway {secrets['gateway']} (cookie not shown)")
+
+
+def cmd_auth_dialog(args, cfg):
+    """Be the openconnect plugin's auth dialog, as nm-applet runs it.
+
+    nm-applet answers NetworkManager's secrets request itself when you pick
+    the VPN in its menu (NetworkManager prefers the agent in the process that
+    asked), so nu-vpn's agent never hears about it. nm-applet then runs the
+    plugin's auth-dialog program:
+
+        auth-dialog -u UUID -n NAME -s SERVICE [-i] [-r] [-t HINT]...
+
+    writes DATA_KEY=/DATA_VAL=/SECRET_KEY=/SECRET_VAL= lines, DONE and QUIT
+    to its stdin (then closes it), and reads back "key\nvalue\n" lines from
+    stdout, ending at an empty line. Exit status 0 means "use these"; any
+    other status means cancelled.
+
+    For the configured connection this runs nu-vpn's sign-in. Anything else,
+    or a sign-in that fails, goes to the stock dialog (--fallback) unchanged.
+    """
+    request = sys.stdin.buffer.read()
+
+    def stock_dialog(why):
+        if not args.fallback:
+            log(f"{why}; no stock dialog to hand over to")
+            sys.exit(EXIT_FAILED)
+        log(f"{why}; handing over to {os.path.basename(args.fallback)}")
+        sys.exit(subprocess.run([args.fallback] + args.passthrough, input=request).returncode)
+
+    if args.u not in config_uuids(cfg):
+        stock_dialog(f"{args.n or args.u} isn't a connection nu-vpn signs in to")
+    if not args.i:
+        # The round without interaction only wants secrets already saved, and
+        # the cookie never is. Answering "none" moves NetworkManager on to the
+        # interactive round straight away.
+        sys.stdout.write("\n\n")
+        return
+
+    # Our answer must be the only thing on stdout, and nm-applet waits for
+    # stdout to close: keep it away from WebKit's and kdialog's processes.
+    answer = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    try:
+        secrets = login_secrets(cfg, args.u, interactive=True)
+    except Exception as e:
+        if isinstance(e, Abort):
+            log(str(e))
+            if e.code == EXIT_CANCELED:
+                sys.exit(EXIT_CANCELED)
+        else:
+            import traceback
+            traceback.print_exc()
+        notify(f"VPN sign-in failed: {e}")
+        os.dup2(answer.fileno(), 1)
+        answer.close()
+        stock_dialog("nu-vpn's sign-in failed")
+    log("sign-in done; handing the cookie to nm-applet")
+    answer.write("".join(f"{k}\n{v}\n" for k, v in secrets.items()) + "\n\n")
+    answer.close()
 
 
 def cmd_setup(args, cfg):
@@ -1178,15 +1243,34 @@ def main():
     p.add_argument("--uuid")
     p.set_defaults(func=cmd_connect)
 
+    p = sub.add_parser("auth-dialog", add_help=False,
+                       help="NetworkManager's VPN auth-dialog protocol (nm-applet runs this)")
+    p.add_argument("--fallback", help="stock auth dialog for everything nu-vpn doesn't handle")
+    p.add_argument("-u", required=True, help="connection UUID")
+    p.add_argument("-n", help="connection name")
+    p.add_argument("-s", help="VPN service")
+    p.add_argument("-i", action="store_true", help="interaction allowed")
+    p.add_argument("-r", action="store_true", help="ask again (secrets were wrong)")
+    p.add_argument("-t", action="append", default=[], help="hint")
+    p.add_argument("--external-ui-mode", action="store_true")
+    p.set_defaults(func=cmd_auth_dialog)
+
     p = sub.add_parser("forget", help="clear the remembered Microsoft/Duo session")
     p.set_defaults(func=cmd_forget)
 
     args = ap.parse_args()
+    if args.cmd == "auth-dialog":
+        # The stock dialog gets exactly what nm-applet gave us.
+        rest = sys.argv[sys.argv.index("auth-dialog") + 1:]
+        if "--fallback" in rest:
+            i = rest.index("--fallback")
+            del rest[i:i + 2]
+        args.passthrough = [a for a in rest if not a.startswith("--fallback=")]
     try:
         args.func(args, load_config())
     except Abort as e:
         log(str(e))
-        if args.cmd == "login" and e.code not in (EXIT_CANCELED, EXIT_NEEDS_USER):
+        if args.cmd in ("login", "auth-dialog") and e.code not in (EXIT_CANCELED, EXIT_NEEDS_USER):
             notify(f"VPN sign-in failed: {e}")
         sys.exit(e.code)
     except KeyboardInterrupt:

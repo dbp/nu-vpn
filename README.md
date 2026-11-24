@@ -50,6 +50,17 @@ desktop's own openconnect sign-in window (with a password box) instead:
 Other connections, and anything other than Plasma's Connect, go to the
 remaining agents unchanged.
 
+**With nm-applet** (e.g. NixOS + XMonad) the agent isn't enough: when you pick
+the VPN in nm-applet's menu, NetworkManager asks the agent inside the process
+that asked, nm-applet itself, whatever the start times. nm-applet then runs the
+openconnect plugin's `auth-dialog=` program, so that has to be nu-vpn:
+`nu-vpn auth-dialog --fallback <stock nm-openconnect-auth-dialog>` speaks
+nm-applet's dialog protocol, signs in for the configured connection, and hands
+other connections (or a failed sign-in) to the stock dialog unchanged. The
+NixOS config (`~/code/nixos`, `pkgs/default.nix`) builds a copy of the plugin
+whose `.name` file points there. nm-applet reads that file at startup, so
+restart it after changing it.
+
 What happens when things go wrong:
 
 - **Deny** on the Duo push, or **Cancel** on the code box, cancels the
@@ -72,6 +83,7 @@ What happens when things go wrong:
 | `nu-vpn login` | run the sign-in once without connecting; prints the gateway |
 | `nu-vpn login --probe` | load the sign-in and describe the first step it recognises, submitting nothing |
 | `nu-vpn forget` | clear the remembered Microsoft/Duo session |
+| `nu-vpn auth-dialog` | the openconnect plugin's auth dialog, run by nm-applet (not by hand) |
 
 ## Config: `~/.config/nu-vpn/config.ini`
 
@@ -104,6 +116,7 @@ and button labels. It never records field values.
 
 ```sh
 python3 tests/mock_flow.py
+python3 tests/auth_dialog.py    # nm-applet's dialog protocol, with a fake stock dialog
 ```
 
 ## Uninstall
