@@ -972,6 +972,37 @@ def cmd_connect(args, cfg):
 
 # ---------------------------------------------------------------- agent ----
 
+# Desktop programs that register a NetworkManager secret agent of their own.
+RIVAL_AGENTS = ("kded6", "kded5", "nm-applet", "gnome-shell")
+
+
+def process_start_time(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def rival_agents():
+    """(pid, name) of your processes that are other NetworkManager agents."""
+    found = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit() or int(p.name) == os.getpid():
+            continue
+        try:
+            if p.stat().st_uid != os.getuid():
+                continue
+            name = os.path.basename(os.readlink(p / "exe"))
+        except OSError:
+            continue
+        # NixOS runs wrapped programs as .nm-applet-wrapped and so on.
+        name = re.sub(r"-wrapped$", "", name.lstrip("."))
+        if name in RIVAL_AGENTS:
+            found.append((int(p.name), name))
+    return found
+
+
 def cmd_agent(args, cfg):
     import dbus
     import dbus.service
@@ -1097,29 +1128,18 @@ def cmd_agent(args, cfg):
             log(f"could not register with NetworkManager: {e}")
     bus.watch_name_owner(NM, register)
 
-    # NetworkManager asks the most recently *started* agent first. If Plasma's
-    # kded restarts after us, exit so systemd restarts us and we're newest again.
-    def start_time(pid):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-            return int(stat.rsplit(")", 1)[1].split()[19])
-        except (OSError, ValueError, IndexError):
-            return 0
-    mine = start_time(os.getpid())
+    # NetworkManager asks the most recently *started* agent first. If another
+    # desktop agent (re)starts after us, exit so systemd restarts us and we're
+    # newest again. Otherwise it shows its own sign-in window instead of us.
+    mine = process_start_time(os.getpid())
 
     def check_rivals():
         if agent.pending:
             return True
-        for p in Path("/proc").iterdir():
-            if not p.name.isdigit():
-                continue
-            try:
-                if p.stat().st_uid != os.getuid() or (p / "comm").read_text().strip() not in ("kded6", "kded5"):
-                    continue
-            except OSError:
-                continue
-            if start_time(p.name) > mine:
-                log("Plasma's agent restarted after us; restarting to stay first in line")
+        for pid, name in rival_agents():
+            if process_start_time(pid) > mine:
+                log(f"{name} (another NetworkManager agent) started after us; "
+                    "restarting to stay first in line")
                 loop.quit()
                 return False
         return True

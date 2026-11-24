@@ -23,7 +23,10 @@ nu-vpn setup          # username -> ~/.config/nu-vpn/config.ini, password -> key
 
 NetworkManager gets VPN cookies from *secret agents*, and it asks the one
 started most recently first. `nu-vpn agent` (the `nu-vpn-agent` user service)
-starts after Plasma's kded, so it answers for the configured connection:
+starts after the desktop's own agent (Plasma's kded, or nm-applet), so it
+answers for the configured connection. If that agent restarts later, nu-vpn
+restarts itself within 30 s to be newest again; otherwise you'd get the
+desktop's own openconnect sign-in window (with a password box) instead:
 
 1. It asks the portal (`/global-protect/prelogin.esp`) for the SAML request.
 2. A hidden WebKit view runs the Microsoft sign-in. It fills in the username
